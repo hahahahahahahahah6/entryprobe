@@ -10,6 +10,7 @@ import zipfile
 
 from entryprobe.checker import (
     ENTRY_MISSING_MODULE,
+    ENTRY_UNPARSEABLE,
     ENTRY_OK,
     NO_ENTRY_POINTS,
     UNKNOWN_IMPORT,
@@ -52,7 +53,7 @@ def test_no_entry_points_is_informational():
 
 def test_entry_ok_when_target_present():
     (c,) = check_entry_points({"run": "app:main"}, ["app.py"],
-                              read_source=lambda m: "import sys\n")
+                              read_source=lambda m: "import sys\ndef main(): pass\n")
     assert c.verdict == ENTRY_OK
     assert not has_problems([c])
 
@@ -69,7 +70,7 @@ def test_first_party_import_missing_is_unknown_not_hard_missing():
     files = ["app.py"]
     src = "import sys\nfrom helper import thing\n"
     (c,) = check_entry_points({"run": "app:main"}, files,
-                              read_source=lambda m: src)
+                              read_source=lambda m: src + "\ndef main(): pass\n")
     assert c.verdict == UNKNOWN_IMPORT
     assert "helper" in c.detail
     assert "review needed" in c.detail
@@ -81,7 +82,7 @@ def test_dist_name_alias_avoids_false_positive():
     files = ["app.py"]
     src = "from PIL import Image\n"
     (c,) = check_entry_points({"run": "app:main"}, files,
-                              read_source=lambda m: src,
+                              read_source=lambda m: src + "\ndef main(): pass\n",
                               requires_dist=["Pillow>=9"])
     assert c.verdict == ENTRY_OK
 
@@ -91,7 +92,7 @@ def test_undeclared_divergent_import_is_unknown():
     files = ["app.py"]
     src = "from bs4 import BeautifulSoup\n"
     (c,) = check_entry_points({"run": "app:main"}, files,
-                              read_source=lambda m: src)
+                              read_source=lambda m: src + "\ndef main(): pass\n")
     assert c.verdict == UNKNOWN_IMPORT
     assert has_problems([c])
 
@@ -100,7 +101,7 @@ def test_declared_dependency_import_is_ok():
     files = ["app.py"]
     src = "import requests\n"
     (c,) = check_entry_points({"run": "app:main"}, files,
-                              read_source=lambda m: src,
+                              read_source=lambda m: src + "\ndef main(): pass\n",
                               requires_dist=["requests (>=2.0)"])
     assert c.verdict == ENTRY_OK
 
@@ -109,7 +110,7 @@ def test_stdlib_imports_are_skipped():
     files = ["app.py"]
     src = "import os, sys, argparse\nfrom pathlib import Path\n"
     (c,) = check_entry_points({"run": "app:main"}, files,
-                              read_source=lambda m: src)
+                              read_source=lambda m: src + "\ndef main(): pass\n")
     assert c.verdict == ENTRY_OK
 
 
@@ -117,7 +118,7 @@ def test_unparseable_source_degrades_gracefully():
     files = ["app.py"]
     (c,) = check_entry_points({"run": "app:main"}, files,
                               read_source=lambda m: "def broken(:\n")
-    assert c.verdict == ENTRY_OK  # target presence only
+    assert c.verdict == ENTRY_UNPARSEABLE
 
 
 def test_direct_import_roots_basic():
