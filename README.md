@@ -31,7 +31,7 @@ top-level `cli/` directory; wheel builds force-include it via Hatch, while
 editable installs expose only `src/`. (That repo is deprecated, so this one is
 still broken and won't be fixed.)
 
-entryprobe checks that a package's *declared* console_scripts entry points can
+entryprobe checks that a package's *declared* console_scripts and gui_scripts entry points can
 *actually start* — the release-integrity question nobody's CI asks.
 
 Part of the release-integrity series:
@@ -72,11 +72,12 @@ Exit codes: `0` clean, `1` problems found, `2` errors (bad args, unreadable whee
 
 ## What `check` actually verifies
 
-For each `console_scripts` entry point:
+For each `console_scripts` or `gui_scripts` entry point:
 
 1. The target module file exists in the distribution (`ENTRY_OK` vs
    `ENTRY_MISSING_MODULE`).
-2. The target's **module-level imports that run at import time** are accounted
+2. The first target attribute is defined when source is available; unparseable source is reported. Dynamic `__getattr__` and star imports prevent a definite missing-attribute verdict.
+3. The target's **module-level imports that run at import time** are accounted
    for: stdlib is skipped, `Requires-Dist` dependencies are expected (plus a
    small documented alias table for famous dist-name/import-name divergences
    like Pillow → PIL). Anything else absent from the distribution is
@@ -122,15 +123,16 @@ the test environment than the release; the report distinguishes this case.
 |---|---|---|
 | `ENTRY_OK` | target module present; no missing imports found within static scope (not a proof the module imports successfully) | no |
 | `ENTRY_MISSING_MODULE` | the entry target module itself is absent from the distribution | yes |
+| `ENTRY_MISSING_ATTR` | first target attribute is absent from parseable source | yes |
+| `ENTRY_UNPARSEABLE` | target source has a syntax error | yes |
 | `UNKNOWN_IMPORT` | an import-time dependency is unverifiable: absent and undeclared — missing first-party module or divergent third-party name; review needed | yes |
-| `NO_ENTRY_POINTS` | no `console_scripts` declared | no (informational) |
+| `NO_ENTRY_POINTS` | no `console_scripts` or `gui_scripts` declared | no (informational) |
 | `SMOKE_OK` / `SMOKE_FAILED` / `SMOKE_TIMEOUT` | smoke test outcome | failed/timeout: yes |
 
 ## What entryprobe does not verify
 
 The static check is one import level deep and syntactic: it proves the entry
-target and its import-time dependencies are *present*, not that importing
+target and its direct import-time dependencies are accounted for, not that importing
 them *succeeds* (a module can be present and still raise). Deep runtime
 failures are what `smoke` is for — and smoke only ever runs a local wheel you
-name, with arguments you choose. Entry points whose targets are C extensions
-or namespace packages are checked for file presence only.
+name, with arguments you choose. Targets without readable Python source, including C extensions, are checked for file presence only. Namespace packages are recognized from their recorded contents.
