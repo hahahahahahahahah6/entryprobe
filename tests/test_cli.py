@@ -13,7 +13,7 @@ LLAMA_WHEEL = os.path.join(FIX, "llama_cpp_scripts-0.0.0-py3-none-any.whl")
 
 
 def make_wheel(tmp_path, entry_points="[console_scripts]\nrunme=app:main\n", files=None):
-    files = files or {"app.py": "import sys\n"}
+    files = files or {"app.py": "import sys\ndef main(): pass\n"}
     path = str(tmp_path / "demo-1.0-py3-none-any.whl")
     with zipfile.ZipFile(path, "w") as zf:
         for fname, content in files.items():
@@ -60,7 +60,7 @@ def test_check_package_not_installed(capsys):
 
 
 def test_check_package_installed_mocked(monkeypatch, capsys):
-    monkeypatch.setattr(cli_mod, "installed_entry_points", lambda n: {"run": "app:main"})
+    monkeypatch.setattr(cli_mod, "installed_all_entry_points", lambda n: {"console_scripts": {"run": "app:main"}, "gui_scripts": {}})
     monkeypatch.setattr(cli_mod, "installed_files", lambda n: ["app.py"])
     monkeypatch.setattr(cli_mod, "installed_requires_dist", lambda n: [])
     assert main(["check", "--package", "whatever"]) == 0
