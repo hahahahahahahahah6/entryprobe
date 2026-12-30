@@ -4,24 +4,31 @@ from __future__ import annotations
 import configparser
 import re
 import zipfile
+from email.parser import Parser
+
+
+def parse_all_entry_points(text: str) -> dict[str, dict[str, str]]:
+    """Parse supported script groups, retaining case and the last duplicate."""
+    cp = configparser.ConfigParser(interpolation=None, strict=False)
+    cp.optionxform = str
+    cp.read_string(text.lstrip("\ufeff"))
+    return {group: dict(cp.items(group)) if cp.has_section(group) else {}
+            for group in ("console_scripts", "gui_scripts")}
 
 
 def parse_entry_points(text: str) -> dict[str, str]:
-    """Parse entry_points.txt content -> {script name: 'module:attr'} for console_scripts."""
-    cp = configparser.ConfigParser()
-    cp.read_string(text)
-    if not cp.has_section("console_scripts"):
-        return {}
-    return {name: target for name, target in cp.items("console_scripts")}
+    return parse_all_entry_points(text)["console_scripts"]
+
+
+def read_wheel_all_entry_points(path: str) -> dict[str, dict[str, str]]:
+    with zipfile.ZipFile(path) as zf:
+        matches = [n for n in zf.namelist() if n.endswith(".dist-info/entry_points.txt")]
+        text = zf.read(matches[0]).decode("utf-8", "replace") if matches else ""
+        return parse_all_entry_points(text)
 
 
 def read_wheel_entry_points(path: str) -> dict[str, str]:
-    """{script name: target} from a wheel file; {} when no entry_points.txt."""
-    with zipfile.ZipFile(path) as zf:
-        matches = [n for n in zf.namelist() if n.endswith(".dist-info/entry_points.txt")]
-        if not matches:
-            return {}
-        return parse_entry_points(zf.read(matches[0]).decode("utf-8", "replace"))
+    return read_wheel_all_entry_points(path)["console_scripts"]
 
 
 def wheel_files(path: str) -> list[str]:
@@ -36,7 +43,7 @@ def dist_name(req: str) -> str:
     head = req.split(";")[0].strip()
     # strip URL spec and version constraints: take the leading name token
     m = re.match(r"([A-Za-z0-9_.\-]+)", head)
-    return m.group(1) if m else head.split()[0]
+    return m.group(1) if m else ""
 
 
 def read_wheel_metadata(path: str) -> dict:
@@ -46,9 +53,9 @@ def read_wheel_metadata(path: str) -> dict:
         names = zf.namelist()
         md = [n for n in names if n.endswith(".dist-info/METADATA")]
         if md:
-            for line in zf.read(md[0]).decode("utf-8", "replace").splitlines():
-                if line.startswith("Requires-Dist:"):
-                    out["requires_dist"].append(dist_name(line.split(":", 1)[1]))
+            message = Parser().parsestr(zf.read(md[0]).decode("utf-8", "replace"))
+            for value in message.get_all("Requires-Dist", []):
+                out["requires_dist"].append(dist_name(value.replace("\n", " ")))
         tl = [n for n in names if n.endswith(".dist-info/top_level.txt")]
         if tl:
             out["top_level"] = [
@@ -80,5 +87,15 @@ def module_file_candidates(module: str) -> list[str]:
 
 
 def module_present(files: list[str], module: str) -> bool:
-    fileset = set(files)
-    return any(c in fileset for c in module_file_candidates(module))
+    base = module.replace(".", "/")
+    for path in files:
+        path = path.replace("\\", "/")
+        while path.startswith("./"):
+            path = path[2:]
+        if path.startswith(base + "/"):
+            return True
+        if path in (base + ".py", base + ".pyc"):
+            return True
+        if path.startswith(base + ".") and path.endswith((".so", ".pyd")):
+            return True
+    return False
