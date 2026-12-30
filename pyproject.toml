@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "entryprobe"
-version = "0.1.0"
+version = "0.2.0"
 description = "Verify that a package's console_scripts entry points can actually start after install"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -29,3 +29,6 @@ Homepage = "https://github.com/hahahahahahahahah6/entryprobe"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+markers = ["slow: tests that create a real venv"]
