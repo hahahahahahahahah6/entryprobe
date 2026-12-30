@@ -28,7 +28,9 @@ UNKNOWN_IMPORT = "UNKNOWN_IMPORT"  # an import-time dependency is unverifiable:
 # from its import name. Needs human review; never a silent pass.
 NO_ENTRY_POINTS = "NO_ENTRY_POINTS"  # nothing declared; informational
 
-PROBLEM_VERDICTS = {ENTRY_MISSING_MODULE, UNKNOWN_IMPORT}
+ENTRY_MISSING_ATTR = "ENTRY_MISSING_ATTR"
+ENTRY_UNPARSEABLE = "ENTRY_UNPARSEABLE"
+PROBLEM_VERDICTS = {ENTRY_MISSING_MODULE, ENTRY_MISSING_ATTR, ENTRY_UNPARSEABLE, UNKNOWN_IMPORT}
 
 # Famous distribution-name -> import-name divergences (documented heuristic).
 # If an import root matches a *declared* dependency through this table, it is
@@ -65,80 +67,113 @@ def _catches_import_error(try_node: ast.Try) -> bool:
     return False
 
 
-def _is_skip_guard(node: ast.If) -> bool:
-    """Guards whose bodies never run at import time: TYPE_CHECKING, __main__."""
-    test = node.test
+def _guard(test):
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        value = _guard(test.operand)
+        return None if value is None else not value
     if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
-        return True
-    if isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING":
-        return True
-    # if __name__ == "__main__": — script-mode only; a console_script imports
-    # the module instead, so this block never executes on entry-point start.
-    if (isinstance(test, ast.Compare) and len(test.ops) == 1
-            and isinstance(test.ops[0], ast.Eq)):
-        names, consts = set(), set()
-        for part in [test.left, *test.comparators]:
-            if isinstance(part, ast.Name):
-                names.add(part.id)
-            elif isinstance(part, ast.Constant):
-                consts.add(part.value)
-        if names == {"__name__"} and consts == {"__main__"}:
-            return True
-    return False
+        return False
+    if (isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+            and isinstance(test.value, ast.Name) and test.value.id == "typing"):
+        return False
+    if isinstance(test, ast.Compare) and len(test.ops) == 1 and len(test.comparators) == 1:
+        parts = (test.left, test.comparators[0])
+        if (any(isinstance(x, ast.Name) and x.id == "__name__" for x in parts)
+                and any(isinstance(x, ast.Constant) and x.value == "__main__" for x in parts)):
+            if isinstance(test.ops[0], ast.Eq):
+                return False
+            if isinstance(test.ops[0], ast.NotEq):
+                return True
+    return None
+
+
+def _blocks(stmts, imports=False):
+    """Yield statements in import-time compound blocks, excluding functions."""
+    for stmt in stmts:
+        yield stmt
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if isinstance(stmt, ast.If):
+            guard = _guard(stmt.test) if imports else None
+            if guard is not False:
+                yield from _blocks(stmt.body, imports)
+            if guard is not True:
+                yield from _blocks(stmt.orelse, imports)
+        elif isinstance(stmt, (ast.Try,) + ((getattr(ast, "TryStar"),) if hasattr(ast, "TryStar") else ())):
+            if imports and _catches_import_error(stmt):
+                continue
+            for block in [stmt.body] + [h.body for h in stmt.handlers] + [stmt.orelse, stmt.finalbody]:
+                yield from _blocks(block, imports)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith, ast.For, ast.AsyncFor, ast.While, ast.ClassDef)):
+            yield from _blocks(stmt.body, imports)
+            yield from _blocks(getattr(stmt, "orelse", []), imports)
+        elif getattr(ast, "Match", None) is not None and isinstance(stmt, ast.Match):
+            for case in stmt.cases:
+                yield from _blocks(case.body, imports)
+
+
+def _defined(tree):
+    names = set()
+    star = False
+    def targets(node):
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+        elif isinstance(node, (ast.Tuple, ast.List)):
+            for item in node.elts:
+                targets(item)
+    for stmt in _blocks(tree.body):
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(stmt.name)
+        elif isinstance(stmt, ast.Import):
+            names.update(a.asname or a.name.split(".")[0] for a in stmt.names)
+        elif isinstance(stmt, ast.ImportFrom):
+            for alias in stmt.names:
+                if alias.name == "*":
+                    star = True
+                else:
+                    names.add(alias.asname or alias.name)
+        elif isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                targets(target)
+        elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor)):
+            targets(stmt.target)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            for item in stmt.items:
+                if item.optional_vars:
+                    targets(item.optional_vars)
+    return names, star
+
+
+def _imports(tree, module, is_package=False):
+    package = module.split(".") if is_package else module.split(".")[:-1]
+    for stmt in _blocks(tree.body, imports=True):
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                yield alias.name, None
+        elif isinstance(stmt, ast.ImportFrom):
+            if stmt.level:
+                if stmt.level > len(package):
+                    continue
+                base = package[:len(package) - stmt.level + 1]
+                if stmt.module:
+                    base += stmt.module.split(".")
+            else:
+                base = stmt.module.split(".") if stmt.module else []
+            if not base:
+                continue
+            path = ".".join(base)
+            # Only a one-segment absolute base or a bare relative import
+            # needs submodule-or-export analysis.
+            inspect_names = (stmt.level and not stmt.module) or (not stmt.level and len(base) == 1)
+            yield path, [a.name for a in stmt.names if a.name != "*"] if inspect_names else None
 
 
 def direct_import_roots(source: str, module: str) -> list[str]:
-    """Module-level import roots that execute at import time (one level).
-
-    Only top-level statements count: function/class-level (lazy) imports do
-    not affect whether the entry point *starts*. Imports guarded by
-    ``if TYPE_CHECKING:`` or ``try/except ImportError`` are optional and
-    skipped. Unparseable source -> [] (degrades to target-presence only).
-    """
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError):
         return []
-    pkg_parts = module.split(".")[:-1]
-    roots: list[str] = []
-
-    def add_from(node: ast.ImportFrom) -> None:
-        if node.level and node.level > 1:
-            return  # deeper relative imports: out of one-level scope
-        base = pkg_parts if node.level == 1 else []
-        if node.module:
-            full = base + node.module.split(".")
-        else:
-            full = base + [a.name for a in node.names]
-        if full and full[0]:
-            roots.append(full[0])
-
-    def visit_block(stmts: list[ast.stmt]) -> None:
-        for stmt in stmts:
-            if isinstance(stmt, ast.Import):
-                for a in stmt.names:
-                    roots.append(a.name.split(".")[0])
-            elif isinstance(stmt, ast.ImportFrom):
-                add_from(stmt)
-            elif isinstance(stmt, ast.If) and not _is_skip_guard(stmt):
-                visit_block(stmt.body)
-                visit_block(stmt.orelse)
-            elif isinstance(stmt, ast.Try) and not _catches_import_error(stmt):
-                visit_block(stmt.body)
-                for handler in stmt.handlers:
-                    visit_block(handler.body)
-                visit_block(stmt.orelse)
-                visit_block(stmt.finalbody)
-            # FunctionDef/ClassDef/While/For at module level: their bodies
-            # are lazy; only `if`/`try` guards are unwrapped above.
-
-    visit_block(tree.body)
-    # dedupe, preserve order
-    seen: list[str] = []
-    for r in roots:
-        if r and r not in seen:
-            seen.append(r)
-    return seen
+    return list(dict.fromkeys(path.split(".")[0] for path, _ in _imports(tree, module)))
 
 
 @dataclass
@@ -149,6 +184,7 @@ class EntryCheck:
     verdict: str = ENTRY_OK
     detail: str = ""
     source: str = ""  # wheel path or 'installed:<name>'
+    group: str = "console_scripts"
 
 
 def check_entry_points(
@@ -159,6 +195,7 @@ def check_entry_points(
     requires_dist: list[str] | None = None,
     top_level: list[str] | None = None,
     source: str = "",
+    group: str = "console_scripts",
 ) -> list[EntryCheck]:
     """Check each console_scripts target.
 
@@ -168,10 +205,11 @@ def check_entry_points(
     if not entry_points:
         return [EntryCheck(name="-", target="-", module="-",
                            verdict=NO_ENTRY_POINTS,
-                           detail="no console_scripts declared",
+                           detail="no console_scripts/gui_scripts declared",
                            source=source)]
     declared = {_normalize(dist_name(r)) for r in (requires_dist or [])}
-    declared |= {_normalize(t) for t in (top_level or [])}
+    declared |= {_normalize(t) for t in (top_level or [])
+                 if not module_present(files, t)}
     # dist-name -> import-name aliases for declared deps (Pillow -> PIL, ...).
     for d in list(declared):
         alias = _DIST_TO_IMPORT.get(d)
@@ -180,7 +218,7 @@ def check_entry_points(
     results: list[EntryCheck] = []
     for name, target in entry_points.items():
         module = target_module(target)
-        check = EntryCheck(name=name, target=target, module=module, source=source)
+        check = EntryCheck(name=name, target=target, module=module, source=source, group=group)
         if not module_present(files, module):
             check.verdict = ENTRY_MISSING_MODULE
             check.detail = (
@@ -197,11 +235,44 @@ def check_entry_points(
         if read_source is not None:
             src = read_source(module)
             if src is not None:
-                for root in direct_import_roots(src, module):
+                try:
+                    tree = ast.parse(src)
+                except (SyntaxError, ValueError):
+                    check.verdict = ENTRY_UNPARSEABLE
+                    check.detail = "target module source cannot be parsed"
+                    results.append(check)
+                    continue
+                names, star = _defined(tree)
+                attr = target.split(":", 1)[1].split("[")[0].strip().split(".")[0] if ":" in target else ""
+                if attr and attr not in names and "__getattr__" not in names and not star:
+                    check.verdict = ENTRY_MISSING_ATTR
+                    check.detail = f"entry point {name!r} targets missing attribute {attr!r} in {module!r}"
+                    results.append(check)
+                    continue
+                normalized_files = [f.replace("\\", "/").lstrip("./") for f in files]
+                is_package = module.replace(".", "/") + "/__init__.py" in normalized_files
+                for path, from_names in _imports(tree, module, is_package):
+                    root = path.split(".")[0]
                     if root in _STDLIB or _normalize(root) in declared:
                         continue
-                    if not module_present(files, root):
-                        unknown.append(root)
+                    if not module_present(files, path):
+                        if path not in unknown:
+                            unknown.append(path)
+                        continue
+                    if from_names:
+                        package_src = read_source(path)
+                        if package_src is None:
+                            continue
+                        try:
+                            defined, wildcard = _defined(ast.parse(package_src))
+                        except (SyntaxError, ValueError):
+                            continue
+                        if wildcard or "__getattr__" in defined:
+                            continue
+                        for imported in from_names:
+                            full = path + "." + imported
+                            if imported not in defined and not module_present(files, full) and full not in unknown:
+                                unknown.append(full)
         if unknown:
             check.verdict = UNKNOWN_IMPORT
             check.detail = (
