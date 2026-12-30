@@ -75,6 +75,8 @@ def run_smoke(
     requires_dist: list[str] | None = None,
 ) -> SmokeResult:
     """Install wheel into a fresh temp venv (--no-deps) and run the entry point."""
+    if not entry or ".." in entry or "/" in entry or "\\" in entry:
+        raise SmokeError(f"invalid entry point name: {entry!r}")
     if not os.path.isfile(wheel_path):
         raise SmokeError(f"wheel file not found: {wheel_path}")
     tmp = tempfile.mkdtemp(prefix="entryprobe-smoke-")
@@ -82,7 +84,7 @@ def run_smoke(
         venv_dir = os.path.join(tmp, "venv")
         proc = subprocess.run(
             [sys.executable, "-m", "venv", venv_dir],
-            capture_output=True, text=True, timeout=300,
+            capture_output=True, text=True, errors="replace", timeout=300,
         )
         if proc.returncode != 0:
             raise SmokeError(f"venv creation failed: {_tail(proc.stderr)}")
@@ -90,7 +92,7 @@ def run_smoke(
         pip = os.path.join(bindir, "pip")
         proc = subprocess.run(
             [pip, "install", "--no-deps", "--no-input", "-q", wheel_path],
-            capture_output=True, text=True, timeout=300,
+            capture_output=True, text=True, errors="replace", timeout=300,
         )
         if proc.returncode != 0:
             raise SmokeError(f"pip install failed: {_tail(proc.stderr)}")
@@ -103,7 +105,7 @@ def run_smoke(
         try:
             proc = subprocess.run(
                 [script] + args,
-                capture_output=True, text=True, timeout=timeout,
+                capture_output=True, text=True, errors="replace", timeout=timeout,
             )
         except subprocess.TimeoutExpired:
             return SmokeResult(
@@ -127,6 +129,8 @@ def run_smoke(
             returncode=proc.returncode, output_tail=out,
             detail=detail,
         )
+    except subprocess.TimeoutExpired as exc:
+        raise SmokeError(f"venv or pip timed out: {exc}") from exc
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
